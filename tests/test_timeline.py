@@ -87,7 +87,7 @@ async def test_image_records_changes_and_drops_old_ones(hass):
 
 
 def test_power_bins_are_time_weighted_and_split_at_slot_edges():
-    bins = PowerBins()
+    bins = PowerBins(timedelta(minutes=15))
     bins.add(at(1), 1000)
     bins.add(at(1) + timedelta(minutes=5), 4000)
     bins.add(at(1) + timedelta(minutes=20), None)
@@ -100,15 +100,21 @@ def test_power_bins_are_time_weighted_and_split_at_slot_edges():
     assert [slot for slot, _ in bins.averages()] == [at(1.25).timestamp()]
 
 
-def test_power_render_shows_peak_and_feed_in():
+def test_power_render_draws_a_line_broken_at_gaps():
     bins = PowerBins()
     bins.add(at(1), 3240)
-    bins.add(at(2), -1500)
-    bins.add(at(3), 0)
-    svg = render_power("Mittari", bins, START, at(4), END)
+    bins.add(at(2), None)
+    bins.add(at(3), -1500)
+    bins.add(at(4), 0)
+    svg = render_power("Kulutus", bins, START, at(4), END)
     root = ElementTree.fromstring(svg)
-    fills = [node.get("fill") for node in root.iter("{http://www.w3.org/2000/svg}rect")]
-    assert fills.count("#f9e04c") == 4 and fills.count("#4caf50") == 4
+    lines = [
+        node.get("d")
+        for node in root.iter("{http://www.w3.org/2000/svg}path")
+        if node.get("fill") == "none"
+    ]
+    assert len(lines) == 2
+    assert [line.count("L") for line in lines] == [11, 11]
     assert "huippu 3,2 kW" in svg
 
 

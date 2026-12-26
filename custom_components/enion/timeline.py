@@ -150,8 +150,8 @@ def render(
 class PowerBins:
     """Time-weighted average power in fixed slots."""
 
-    def __init__(self, slot: timedelta = timedelta(minutes=15)) -> None:
-        self._slot = slot.total_seconds()
+    def __init__(self, slot: timedelta = timedelta(minutes=5)) -> None:
+        self.slot_seconds = slot.total_seconds()
         self._bins: dict[float, tuple[float, float]] = {}
         self._last: tuple[float, float | None] | None = None
 
@@ -161,8 +161,8 @@ class PowerBins:
         if self._last is not None:
             begin, value = self._last
             while value is not None and begin < now:
-                slot = begin - begin % self._slot
-                stop = min(slot + self._slot, now)
+                slot = begin - begin % self.slot_seconds
+                stop = min(slot + self.slot_seconds, now)
                 total, seconds = self._bins.get(slot, (0.0, 0.0))
                 self._bins[slot] = (total + value * (stop - begin), seconds + stop - begin)
                 begin = stop
@@ -185,7 +185,7 @@ class PowerBins:
 def render_power(
     title: str, bins: PowerBins, start: datetime, now: datetime, end: datetime
 ) -> str:
-    """Return one day of power as bars: use upwards, feed-in downwards."""
+    """Return one day of power as a line; feed-in goes below the zero line."""
     low, high = start.timestamp(), end.timestamp()
     values = [(slot, power) for slot, power in bins.averages() if low <= slot < high]
     peak = max((power for _, power in values), default=0.0)
@@ -202,14 +202,25 @@ def render_power(
     summary = f"huippu {max(peak, 0) / 1000:.1f} kW".replace(".", ",") if values else "Ei tietoa"
     out.append(_text(_X1, 18, 13, "#c3cbd6", summary, 'text-anchor="end"'))
     out.append(f'<path d="M{_X0} {zero:.1f}H{_X1}" stroke="#8d96a3" stroke-width="1" opacity="0.6"/>')
-    width = max(pos(low + 900) - pos(low) - 1, 1)
+
+    # Break the line where slots are missing, so that a gap in data stays visible.
+    runs: list[list[tuple[float, float]]] = []
+    previous = None
     for slot, power in values:
-        height = max(abs(power) * per_watt, 0.8)
-        y = zero - height if power >= 0 else zero
-        color = "#f9e04c" if power >= 0 else "#4caf50"
+        if previous is None or slot - previous > bins.slot_seconds:
+            runs.append([])
+        middle = min(slot + bins.slot_seconds / 2, max(now.timestamp(), slot))
+        runs[-1].append((pos(middle), zero - power * per_watt))
+        previous = slot
+    for run in runs:
+        line = "L".join(f"{x:.1f} {y:.1f}" for x, y in run)
         out.append(
-            f'<rect x="{pos(slot):.1f}" y="{y:.1f}" width="{width:.1f}" '
-            f'height="{height:.1f}" fill="{color}"/>'
+            f'<path d="M{run[0][0]:.1f} {zero:.1f}L{line}L{run[-1][0]:.1f} {zero:.1f}Z" '
+            'fill="#f9e04c" opacity="0.18"/>'
+        )
+        out.append(
+            f'<path d="M{line}" fill="none" stroke="#f9e04c" stroke-width="2" '
+            'stroke-linejoin="round" stroke-linecap="round"/>'
         )
     x = pos(now.timestamp())
     out.append(f'<path d="M{x:.1f} 22v22" stroke="#ffffff" stroke-width="2"/>')
