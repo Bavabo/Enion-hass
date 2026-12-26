@@ -15,10 +15,10 @@ from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
-from .const import DOMAIN, PORT_LOAD, PORT_RELAY
+from .const import DOMAIN, PORT_ENERGY, PORT_LOAD, PORT_RELAY
 from .coordinator import EnionCoordinator
 from .sensor import _make_device_info, _parse_relay_schedule
-from .timeline import Change, Style, render
+from .timeline import Change, PowerBins, Style, render, render_power
 
 _REDRAW_INTERVAL = timedelta(minutes=5)
 
@@ -76,6 +76,14 @@ DESCRIPTIONS: tuple[EnionTimelineDescription, ...] = (
     ),
 )
 
+METER_DESCRIPTION = EnionTimelineDescription(
+    key="enion_meter_timeline",
+    name="Enion Meter Timeline",
+    title="Mittari",
+    source_platform="sensor",
+    source_key="enion_energy_meter_power",
+)
+
 
 async def async_setup_entry(
     hass: HomeAssistant,
@@ -85,8 +93,13 @@ async def async_setup_entry(
     """Set up the timeline images."""
     coordinator: EnionCoordinator = hass.data[DOMAIN][entry.entry_id]
     async_add_entities(
-        EnionTimelineImage(hass, coordinator, entry, description)
-        for description in DESCRIPTIONS
+        [
+            *(
+                EnionTimelineImage(hass, coordinator, entry, description)
+                for description in DESCRIPTIONS
+            ),
+            EnionPowerImage(hass, coordinator, entry, METER_DESCRIPTION),
+        ]
     )
 
 
@@ -210,4 +223,48 @@ class EnionTimelineImage(CoordinatorEntity[EnionCoordinator], ImageEntity):
             dt_util.now(),
             end,
             self.entity_description.legend,
+        ).encode()
+
+
+class EnionPowerImage(EnionTimelineImage):
+    """Today's meter power as 15-minute averages."""
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        coordinator: EnionCoordinator,
+        entry: ConfigEntry,
+        description: EnionTimelineDescription,
+    ) -> None:
+        super().__init__(hass, coordinator, entry, description)
+        self._bins = PowerBins()
+
+    async def _async_load_history(self) -> list[Change]:
+        start = dt_util.start_of_local_day()
+        for moment, state in await super()._async_load_history():
+            try:
+                power = None if state is None else float(state)
+            except ValueError:
+                power = None
+            self._bins.add(max(moment, start), power)
+        return []
+
+    @callback
+    def _record(self) -> None:
+        port_id = self.coordinator.find_port_by_prefix(PORT_ENERGY)
+        power = None if port_id is None else self.coordinator.get_port_values(port_id).get("power")
+        self._bins.add(dt_util.utcnow(), power)
+        self._bins.prune(dt_util.start_of_local_day())
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        """Only record: the picture shows averages, so the timer redraws often enough."""
+        self._record()
+
+    async def async_image(self) -> bytes | None:
+        """Return the power bars as SVG."""
+        start = dt_util.start_of_local_day()
+        end = dt_util.start_of_local_day(start.date() + timedelta(days=1))
+        return render_power(
+            self.entity_description.title, self._bins, start, dt_util.now(), end
         ).encode()
