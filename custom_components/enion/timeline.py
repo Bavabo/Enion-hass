@@ -2,14 +2,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from html import escape
 
 WIDTH = 480
-HEIGHT = 64
+HEIGHT = 60
 _X0 = 16
 _X1 = 464
-_BAR_Y = 38
+_BAR_Y = 35
 _FONT = "Roboto,Arial,sans-serif"
 
 
@@ -56,6 +56,32 @@ def segments(
     return result
 
 
+def _text(x: float, y: float, size: int, fill: str, content: str, extra: str = "") -> str:
+    return (
+        f'<text x="{x:.1f}" y="{y}" font-family="{_FONT}" font-size="{size}" '
+        f'fill="{fill}" {extra}>{escape(content)}</text>'
+    )
+
+
+def _frame(title: str) -> list[str]:
+    return [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {WIDTH} {HEIGHT}" '
+        f'width="{WIDTH}" height="{HEIGHT}">',
+        f'<rect width="{WIDTH}" height="{HEIGHT}" rx="10" fill="#1b2028"/>',
+        _text(_X0, 18, 15, "#ffffff", title),
+    ]
+
+
+def _hours() -> list[str]:
+    return [
+        _text(
+            _X0 + (_X1 - _X0) * hour / 24, 55, 11, "#8d96a3", str(hour),
+            f'text-anchor="{ {0: "start", 24: "end"}.get(hour, "middle") }"',
+        )
+        for hour in (0, 6, 12, 18, 24)
+    ]
+
+
 def render(
     title: str,
     styles: dict[str, Style],
@@ -73,38 +99,27 @@ def render(
     def pos(moment: datetime) -> float:
         return _X0 + (_X1 - _X0) * (moment - start).total_seconds() / day
 
-    def text(x: float, y: float, size: int, fill: str, content: str, extra: str = "") -> str:
-        return (
-            f'<text x="{x:.1f}" y="{y}" font-family="{_FONT}" font-size="{size}" '
-            f'fill="{fill}" {extra}>{escape(content)}</text>'
-        )
-
     heading = title
     if legend and current in styles:
         heading = f"{title}: {styles[current].label.lower()}"
-    out = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {WIDTH} {HEIGHT}" '
-        f'width="{WIDTH}" height="{HEIGHT}">',
-        f'<rect width="{WIDTH}" height="{HEIGHT}" rx="10" fill="#1b2028"/>',
-        text(_X0, 20, 15, "#ffffff", heading),
-    ]
+    out = _frame(heading)
 
     x = float(_X1)
     for state in reversed(legend):
         style = styles[state]
         x -= 6.6 * len(style.label)
-        out.append(text(x, 20, 12, "#c3cbd6", style.label))
+        out.append(_text(x, 18, 12, "#c3cbd6", style.label))
         x -= 14
         if style.color:
-            out.append(f'<circle cx="{x + 5:.1f}" cy="16" r="4.5" fill="{style.color}"/>')
+            out.append(f'<circle cx="{x + 5:.1f}" cy="14" r="4.5" fill="{style.color}"/>')
         else:
-            out.append(f'<path d="M{x - 1:.1f} 16h11" stroke="{style.line}" stroke-width="2"/>')
+            out.append(f'<path d="M{x - 1:.1f} 14h11" stroke="{style.line}" stroke-width="2"/>')
         x -= 10
     if not legend:
         style = styles.get(current or "")
         out.append(
-            text(
-                _X1, 20, 14, (style.color if style and style.color else "#c3cbd6"),
+            _text(
+                _X1, 18, 14, (style.color if style and style.color else "#c3cbd6"),
                 style.label if style else "Ei tietoa",
                 'text-anchor="end" font-weight="700"',
             )
@@ -127,13 +142,77 @@ def render(
 
     x = pos(now)
     out.append(f'<path d="M{x:.1f} {_BAR_Y - 9}v18" stroke="#ffffff" stroke-width="2"/>')
-    for hour in (0, 6, 12, 18, 24):
-        anchor = {0: "start", 24: "end"}.get(hour, "middle")
+    out.extend(_hours())
+    out.append("</svg>")
+    return "".join(out)
+
+
+class PowerBins:
+    """Time-weighted average power in fixed slots."""
+
+    def __init__(self, slot: timedelta = timedelta(minutes=15)) -> None:
+        self._slot = slot.total_seconds()
+        self._bins: dict[float, tuple[float, float]] = {}
+        self._last: tuple[float, float | None] | None = None
+
+    def add(self, moment: datetime, power: float | None) -> None:
+        """Record that the power changed to this value; None means unknown."""
+        now = moment.timestamp()
+        if self._last is not None:
+            begin, value = self._last
+            while value is not None and begin < now:
+                slot = begin - begin % self._slot
+                stop = min(slot + self._slot, now)
+                total, seconds = self._bins.get(slot, (0.0, 0.0))
+                self._bins[slot] = (total + value * (stop - begin), seconds + stop - begin)
+                begin = stop
+        self._last = (now, power)
+
+    def prune(self, start: datetime) -> None:
+        """Forget slots that began before the given time."""
+        low = start.timestamp()
+        self._bins = {slot: value for slot, value in self._bins.items() if slot >= low}
+
+    def averages(self) -> list[tuple[float, float]]:
+        """Return (slot start as a timestamp, average power) in time order."""
+        return [
+            (slot, total / seconds)
+            for slot, (total, seconds) in sorted(self._bins.items())
+            if seconds > 0
+        ]
+
+
+def render_power(
+    title: str, bins: PowerBins, start: datetime, now: datetime, end: datetime
+) -> str:
+    """Return one day of power as bars: use upwards, feed-in downwards."""
+    low, high = start.timestamp(), end.timestamp()
+    values = [(slot, power) for slot, power in bins.averages() if low <= slot < high]
+    peak = max((power for _, power in values), default=0.0)
+    # At least 1 kW of scale, so that a small load does not look like a big one.
+    top = max(peak, 1000.0)
+    bottom = max(-min((power for _, power in values), default=0.0), 0.0)
+    per_watt = 20 / (top + bottom)
+    zero = 23 + top * per_watt
+
+    def pos(moment: float) -> float:
+        return _X0 + (_X1 - _X0) * (moment - low) / (high - low)
+
+    out = _frame(title)
+    summary = f"huippu {max(peak, 0) / 1000:.1f} kW".replace(".", ",") if values else "Ei tietoa"
+    out.append(_text(_X1, 18, 13, "#c3cbd6", summary, 'text-anchor="end"'))
+    out.append(f'<path d="M{_X0} {zero:.1f}H{_X1}" stroke="#8d96a3" stroke-width="1" opacity="0.6"/>')
+    width = max(pos(low + 900) - pos(low) - 1, 1)
+    for slot, power in values:
+        height = max(abs(power) * per_watt, 0.8)
+        y = zero - height if power >= 0 else zero
+        color = "#f9e04c" if power >= 0 else "#4caf50"
         out.append(
-            text(
-                _X0 + (_X1 - _X0) * hour / 24, 59, 11, "#8d96a3", str(hour),
-                f'text-anchor="{anchor}"',
-            )
+            f'<rect x="{pos(slot):.1f}" y="{y:.1f}" width="{width:.1f}" '
+            f'height="{height:.1f}" fill="{color}"/>'
         )
+    x = pos(now.timestamp())
+    out.append(f'<path d="M{x:.1f} 22v22" stroke="#ffffff" stroke-width="2"/>')
+    out.extend(_hours())
     out.append("</svg>")
     return "".join(out)

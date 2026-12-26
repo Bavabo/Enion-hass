@@ -8,7 +8,7 @@ import pytest
 from homeassistant.util import dt as dt_util
 
 from custom_components.enion.image import DESCRIPTIONS, EnionTimelineImage
-from custom_components.enion.timeline import Style, render, segments
+from custom_components.enion.timeline import PowerBins, Style, render, render_power, segments
 
 START = datetime(2026, 12, 26, tzinfo=timezone.utc)
 END = START + timedelta(days=1)
@@ -84,3 +84,33 @@ async def test_image_records_changes_and_drops_old_ones(hass):
     assert [state for _, state in image._history] == ["off", "on"]
     assert image._plan() == [(datetime(2026, 12, 26, 17, tzinfo=timezone.utc), "on")]
     ElementTree.fromstring(await image.async_image())
+
+
+def test_power_bins_are_time_weighted_and_split_at_slot_edges():
+    bins = PowerBins()
+    bins.add(at(1), 1000)
+    bins.add(at(1) + timedelta(minutes=5), 4000)
+    bins.add(at(1) + timedelta(minutes=20), None)
+    bins.add(at(3), 500)
+    assert bins.averages() == [
+        (at(1).timestamp(), pytest.approx(3000)),
+        (at(1.25).timestamp(), pytest.approx(4000)),
+    ]
+    bins.prune(at(1.25))
+    assert [slot for slot, _ in bins.averages()] == [at(1.25).timestamp()]
+
+
+def test_power_render_shows_peak_and_feed_in():
+    bins = PowerBins()
+    bins.add(at(1), 3240)
+    bins.add(at(2), -1500)
+    bins.add(at(3), 0)
+    svg = render_power("Mittari", bins, START, at(4), END)
+    root = ElementTree.fromstring(svg)
+    fills = [node.get("fill") for node in root.iter("{http://www.w3.org/2000/svg}rect")]
+    assert fills.count("#f9e04c") == 4 and fills.count("#4caf50") == 4
+    assert "huippu 3,2 kW" in svg
+
+
+def test_power_render_without_data():
+    assert "Ei tietoa" in render_power("Mittari", PowerBins(), START, at(4), END)
