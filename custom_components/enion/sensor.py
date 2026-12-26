@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any, Callable
 
 from homeassistant.components.sensor import (
@@ -30,6 +31,7 @@ from .const import (
     PORT_BATTERY,
     PORT_ENERGY,
     PORT_GRID,
+    PORT_LOAD,
     PORT_OPTIMIZER,
     PORT_PRICES,
     PORT_WEATHER,
@@ -173,6 +175,42 @@ SENSOR_DESCRIPTIONS: tuple[EnionSensorDescription, ...] = (
         port_prefix=PORT_BATTERY,
         port_sub="0",
         value_fn=_parse_battery_status,
+    ),
+    # ------------------------------------------------------------------ Solar (107/0 = PV inverter)
+    EnionSensorDescription(
+        key="enion_solar_power",
+        name="Enion Solar Power",
+        native_unit_of_measurement=UnitOfPower.WATT,
+        device_class=SensorDeviceClass.POWER,
+        state_class=SensorStateClass.MEASUREMENT,
+        port_prefix=PORT_GRID,
+        port_sub="0",
+        value_fn=lambda v: v.get("power"),
+    ),
+    EnionSensorDescription(
+        key="enion_solar_energy",
+        name="Enion Solar Energy",
+        native_unit_of_measurement=UnitOfEnergy.WATT_HOUR,
+        device_class=SensorDeviceClass.ENERGY,
+        state_class=SensorStateClass.TOTAL,
+        port_prefix=PORT_GRID,
+        port_sub="0",
+        value_fn=lambda v: v.get("energy"),
+    ),
+    # ------------------------------------------------------------------ Relay plans (211/3-4)
+    EnionSensorDescription(
+        key="enion_relay_4_plan",
+        name="Enion Relay 4 Plan",
+        port_prefix=PORT_LOAD,
+        port_sub="3",
+        value_fn=lambda v: None,  # handled by EnionRelayPlanSensor
+    ),
+    EnionSensorDescription(
+        key="enion_relay_5_plan",
+        name="Enion Relay 5 Plan",
+        port_prefix=PORT_LOAD,
+        port_sub="4",
+        value_fn=lambda v: None,  # handled by EnionRelayPlanSensor
     ),
     # ------------------------------------------------------------------ Grid (107/1 = power meter)
     EnionSensorDescription(
@@ -716,6 +754,8 @@ async def async_setup_entry(
             entities.append(EnionWeatherSensor(coordinator, entry, desc, field="sun"))
         elif desc.key == "enion_battery_optimizer_state":
             entities.append(EnionOptimizerSensor(coordinator, entry, desc))
+        elif desc.port_prefix == PORT_LOAD:
+            entities.append(EnionRelayPlanSensor(coordinator, entry, desc))
         elif desc.port_prefix == "user":
             entities.append(EnionUserSensor(coordinator, entry, desc))
         elif desc.port_prefix == "profits":
@@ -770,6 +810,52 @@ class EnionPortSensor(CoordinatorEntity[EnionCoordinator], SensorEntity):
             return None
         values = self.coordinator.get_port_values(port_id)
         return self.entity_description.value_fn(values)
+
+
+def _parse_relay_schedule(values: dict[str, Any]) -> list[dict[str, Any]]:
+    """Convert a load controller schedule to a time-ordered list of on/off changes."""
+    schedule = []
+    for item in values.get("schedule") or []:
+        try:
+            start, action = item
+            timestamp = datetime.fromisoformat(start.replace("Z", "+00:00"))
+            value = action["value"]
+        except (AttributeError, KeyError, TypeError, ValueError):
+            continue
+        if action.get("name") != "is_on" or value is None:
+            continue
+        schedule.append((timestamp, {"time": start, "is_on": value > 0}))
+    schedule.sort(key=lambda entry: entry[0])
+    return [entry for _, entry in schedule]
+
+
+class EnionRelayPlanSensor(EnionPortSensor):
+    """Planned relay state, with the full schedule in the attributes."""
+
+    def _schedule(self) -> list[dict[str, Any]]:
+        port_id = self.coordinator.find_port_by_prefix(
+            self.entity_description.port_prefix,
+            self.entity_description.port_sub,
+        )
+        if port_id is None:
+            return []
+        return _parse_relay_schedule(self.coordinator.get_port_values(port_id))
+
+    @property
+    def native_value(self) -> str | None:
+        """Return the state that the plan holds right now."""
+        now = datetime.now(timezone.utc)
+        current = None
+        for entry in self._schedule():
+            if datetime.fromisoformat(entry["time"].replace("Z", "+00:00")) > now:
+                break
+            current = "on" if entry["is_on"] else "off"
+        return current
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return the upcoming on/off changes."""
+        return {"schedule": self._schedule()}
 
 
 class EnionPriceSensor(CoordinatorEntity[EnionCoordinator], SensorEntity):
