@@ -79,7 +79,7 @@ DESCRIPTIONS: tuple[EnionTimelineDescription, ...] = (
 METER_DESCRIPTION = EnionTimelineDescription(
     key="enion_meter_timeline",
     name="Enion Meter Timeline",
-    title="Mittari",
+    title="Kulutus",
     source_platform="sensor",
     source_key="enion_energy_meter_power",
 )
@@ -227,7 +227,7 @@ class EnionTimelineImage(CoordinatorEntity[EnionCoordinator], ImageEntity):
 
 
 class EnionPowerImage(EnionTimelineImage):
-    """Today's meter power as 15-minute averages."""
+    """Today's meter power as a line of 5-minute averages."""
 
     def __init__(
         self,
@@ -262,7 +262,7 @@ class EnionPowerImage(EnionTimelineImage):
         self._record()
 
     async def async_image(self) -> bytes | None:
-        """Return the power bars as SVG."""
+        """Return the power line as SVG."""
         start = dt_util.start_of_local_day()
         end = dt_util.start_of_local_day(start.date() + timedelta(days=1))
         return render_power(
