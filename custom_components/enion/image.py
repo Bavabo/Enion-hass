@@ -59,7 +59,7 @@ DESCRIPTIONS: tuple[EnionTimelineDescription, ...] = (
     EnionTimelineDescription(
         key="enion_relay_4_timeline",
         name="Enion Relay 4 Timeline",
-        title="Lämmitysrajoitus",
+        title="Lämmitys",
         source_platform="binary_sensor",
         source_key="enion_relay_3",
         styles=_RELAY_STYLES,
